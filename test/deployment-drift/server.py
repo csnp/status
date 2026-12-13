@@ -1,7 +1,8 @@
 """A witness server whose status and body are controlled by files on disk.
 
 Reads CASE_STATUS and CASE_BODY from the working directory on every request so a case can
-change what the domain answers without restarting anything.
+change what the domain answers without restarting anything. If CASE_CUT exists, the answer
+breaks off in the middle of the body.
 """
 import http.server, socketserver, os, sys
 
@@ -18,7 +19,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if status != 304:
-            self.wfile.write(body)
+            self.wfile.write(body[: len(body) // 2] if os.path.exists("CASE_CUT") else body)
 
     def log_message(self, *a):
         pass

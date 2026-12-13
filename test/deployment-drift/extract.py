@@ -1,5 +1,10 @@
 """Pull the shipped run: block, and the shipped env, out of deployment-drift.yml.
 
+    extract.py <workflow>             the check itself
+    extract.py <workflow> env         the job's env, as shell assignments
+    extract.py <workflow> run <id>    the shell of the step with that id
+    extract.py <workflow> if <id>     the condition of the step with that id
+
 The point of extracting rather than re-typing is that what the cases drive is the same
 text that runs on the runner. A harness with its own copy of the logic tests the copy.
 
@@ -20,5 +25,6 @@ if mode == "env":
         # runs its second word as a command.
         sys.stdout.write("%s='%s'\n" % (k, str(v).replace("'", "'\\''")))
 else:
-    step = next(s for s in job["steps"] if s.get("id") == "check")
-    sys.stdout.write(step["run"])
+    wanted = sys.argv[3] if len(sys.argv) > 3 else "check"
+    step = next(s for s in job["steps"] if s.get("id") == wanted)
+    sys.stdout.write(str(step.get(mode, "")))

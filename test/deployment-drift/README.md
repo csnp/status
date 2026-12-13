@@ -13,10 +13,13 @@ it against is the broken one.
 
 ## What is tested
 
-`cases.sh` extracts the `run:` block and the `env:` values out of the shipped workflow and
+`cases.sh` extracts the `run:` blocks and the `env:` values out of the shipped workflow and
 drives them against a git fixture, a stubbed `gh`, and a local server whose status code and
 body each case controls. Nothing is retyped: if the workflow and the cases disagree, the
-workflow wins and the cases go red.
+workflow wins and the cases go red. The blocks are started with the command line GitHub uses
+(`bash --noprofile --norc -eo pipefail`), because a check that passes without `-e` can still
+end halfway there. The stubbed `gh` keeps a run history for each workflow, so that a new
+question about another workflow is not answered with the monitor's.
 
 That last point was learned the hard way here. The first version of the harness supplied
 its own `MAX_DATA_AGE_H=48` instead of reading the shipped one, so raising the shipped
@@ -25,7 +28,7 @@ constant is only testing its own constant.
 
 ## What proves the cases are worth anything
 
-`mutations.sh` breaks the check fifteen ways and requires the suite to go red each time.
+`mutations.sh` breaks the check twenty-four ways and requires the suite to go red each time.
 Several of the mutations are not hypothetical: branching on curl's exit status, and the
 `|| echo 000` fallback that yields the literal `000000`, are both how the first version of
 this family of checks was written in csnp-connect.

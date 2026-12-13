@@ -15,11 +15,13 @@ on:
       - '.github/workflows/deployment-drift.yml'
       - '.github/workflows/drift-check-tests.yml'
       - 'test/deployment-drift/**'
+      - 'test/cyberscore-health/gh-stub'
   pull_request:
     paths:
       - '.github/workflows/deployment-drift.yml'
       - '.github/workflows/drift-check-tests.yml'
       - 'test/deployment-drift/**'
+      - 'test/cyberscore-health/gh-stub'
   workflow_dispatch:
 
 permissions:
