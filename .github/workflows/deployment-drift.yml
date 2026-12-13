@@ -47,9 +47,15 @@ jobs:
       # is the daily summary cadence. 48h clears that maximum twice over, so a single
       # skipped day cannot fire it, and it still catches a 49-day outage on day two.
       MAX_DATA_AGE_H: 48
+      # Measured too. Over the last 1,000 runs each of the monitor and the portal probe to
+      # 2026-12-13, the longest took 5 minutes from being created to being done, and the
+      # longest pause between two that ended was 44 minutes. 15 is three times the one, and
+      # more than the 10 minutes after which the probes are cut off; 60 clears the other.
+      MAX_RUN_MIN: 15
+      MAX_SILENCE_MIN: 60
       ISSUE_TITLE: 'status.csnp.org is showing data that stopped updating'
       # Which open issue is ours: the title, and opened by a workflow. Anyone can open an
-      # issue here with the same title, and it must not stand in for ours.
+      # issue here with the same title. It must not stand in for ours, or be closed by us.
       OUR_ISSUE: 'map(select(.title == env.ISSUE_TITLE and .author.is_bot)) | .[0].number // empty'
     steps:
       - uses: actions/checkout@v6
@@ -88,29 +94,60 @@ jobs:
             fi
           fi
 
-          # ---- B. does the monitor itself still run ---------------------------------
-          # A separate question from A on purpose. A run can succeed and write nothing, and
-          # the monitor can be broken for a day before A notices. B is also the answer to
-          # "what do I do about it", which A on its own does not give.
+          # ---- how the runs of a workflow are read, for B and B2 --------------------
+          # The newest run alone says nothing, because it may still be going. So the last 30
+          # that the schedule started are read, and these are taken from them:
+          #   ENDED_AS, ENDED_AT, ENDED_MIN   how and when the newest run that came to an end
+          #       did so, and how many minutes ago. A cancelled run did not come to an end:
+          #       GitHub cancels one that waits when a newer one joins the queue, and one that
+          #       hangs when its time is up.
+          #   OPEN_MIN   for how long the oldest run that has not ended has been going.
+          #
           # Branching on gh's EXIT STATUS, not on whether the body parses. A GitHub error
           # response is valid JSON and carries a .status field holding the HTTP code, so
           # `jq -e .` accepts it and the fields below read straight out of the error: a
           # 404 was being reported as "the most recent Pages build is '404'". That is the
           # wrong-system diagnosis this whole family of checks exists to avoid, and it is
           # the same shape as branching on curl's exit status instead of its status code.
-          if ! RUNS="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/uptime.yml/runs?per_page=1" 2>/dev/null)"; then
-            RUNS=""
-          fi
-          if [ -z "$RUNS" ] || ! printf '%s' "$RUNS" | jq -e '.workflow_runs' >/dev/null 2>&1; then
+          minutes_since() {
+            local at
+            at="$(date -u -d "$1" +%s 2>/dev/null)" || at=""
+            if [ -n "$at" ]; then echo $(( ( NOW - at ) / 60 )); else echo 999999; fi
+          }
+          read_runs() { # <workflow>: false when its history could not be read
+            local runs open
+            runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?event=schedule&per_page=30" 2>/dev/null)" || return 1
+            printf '%s' "$runs" | jq -e '.workflow_runs' >/dev/null 2>&1 || return 1
+            SEEN="$(printf '%s' "$runs" | jq '.workflow_runs | length')"
+            read -r ENDED_AS ENDED_AT < <(printf '%s' "$runs" | jq -r '
+              [.workflow_runs[] | select(.status == "completed" and .conclusion != "cancelled" and .conclusion != "skipped")]
+              | max_by(.updated_at) | if . == null then "none never" else "\(.conclusion) \(.updated_at)" end')
+            ENDED_MIN="$(minutes_since "$ENDED_AT")"
+            open="$(printf '%s' "$runs" | jq -r '[.workflow_runs[] | select(.status != "completed") | .created_at] | min // empty')"
+            OPEN_MIN=0
+            [ -z "$open" ] || OPEN_MIN="$(minutes_since "$open")"
+            echo "$1 last ended: $ENDED_AT ($ENDED_AS, ${ENDED_MIN} min ago, limit $MAX_SILENCE_MIN), longest still going: ${OPEN_MIN} min (limit $MAX_RUN_MIN)"
+          }
+          hung() { # <workflow>: one that has been going for longer than any run ever should
+            [ "$OPEN_MIN" -le "$MAX_RUN_MIN" ] || echo "A run of $1 that began ${OPEN_MIN} minutes ago has not come to an end, against a limit of ${MAX_RUN_MIN}. Runs that hang also keep the ones after them waiting." >> failures.txt
+          }
+
+          # ---- B. does the monitor itself still run ---------------------------------
+          # A separate question from A on purpose. A run can succeed and write nothing, and
+          # the monitor can be broken for a day before A notices. B is also the answer to
+          # "what do I do about it", which A on its own does not give.
+          if ! read_runs uptime.yml; then
             echo "The run history for uptime.yml could not be read, so whether the monitor is running is unknown. This run proves nothing about question B, which is itself worth knowing. Most likely the workflow token lost actions:read." >> failures.txt
           else
-            LAST_CONCLUSION="$(printf '%s' "$RUNS" | jq -r '.workflow_runs[0].conclusion // "none"')"
-            LAST_AT="$(printf '%s' "$RUNS" | jq -r '.workflow_runs[0].created_at // "never"')"
-            echo "uptime.yml last run: $LAST_AT ($LAST_CONCLUSION)"
-            if [ "$LAST_CONCLUSION" != "success" ]; then
+            if [ "$ENDED_AS" = "none" ]; then
+              echo "None of the last runs of the uptime monitor's own workflow came to an end, so nothing is measuring the sites this page reports on." >> failures.txt
+            elif [ "$ENDED_AS" != "success" ]; then
               OK_AT="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/uptime.yml/runs?status=success&per_page=1" --jq '.workflow_runs[0].created_at // "never"' 2>/dev/null || echo 'unknown')"
-              echo "The uptime monitor's own workflow last finished '$LAST_CONCLUSION' at $LAST_AT, and last succeeded at $OK_AT. While it is failing, nothing is measuring the sites this page reports on. A failing scheduled workflow raises no alert by itself, which is how the 2026-06-17 outage went 49 days unnoticed." >> failures.txt
+              echo "The uptime monitor's own workflow last finished '$ENDED_AS' at $ENDED_AT, and last succeeded at $OK_AT. While it is failing, nothing is measuring the sites this page reports on. A failing scheduled workflow raises no alert by itself, which is how the 2026-06-17 outage went 49 days unnoticed." >> failures.txt
+            elif [ "$ENDED_MIN" -gt "$MAX_SILENCE_MIN" ]; then
+              echo "No run of the uptime monitor's own workflow has finished in the last $MAX_SILENCE_MIN minutes; the last one did at $ENDED_AT. Nothing is measuring the sites this page reports on; the schedule is stalled, disabled, or refused, or its runs do not come to an end." >> failures.txt
             fi
+            hung uptime.yml
           fi
 
           # ---- B2. do the two health probes still run -------------------------------
@@ -118,29 +155,26 @@ jobs:
           # (it moved here on 2026-09-16 because a private repository's minutes are metered
           # and it had exhausted them), and cyberscore-health.yml watches www.cyberscore.org
           # the same way. The same question as B, for the same reason: a probe that has
-          # stopped running reports nothing, and nothing reads as healthy.
+          # stopped running reports nothing, and nothing reads as healthy. Nor does one that
+          # always starts and never ends. "success" and "failure" are both an answer about the
+          # site, because a probe that finds it down reports that itself; no other end is.
           for PROBE in "portal-health.yml portal.csnp.org" "cyberscore-health.yml www.cyberscore.org"; do
             PROBE_WF="${PROBE% *}"
             WATCHED="${PROBE#* }"
-            if ! PRUNS="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$PROBE_WF/runs?per_page=1" 2>/dev/null)"; then
-              PRUNS=""
-            fi
-            if [ -z "$PRUNS" ] || ! printf '%s' "$PRUNS" | jq -e '.workflow_runs' >/dev/null 2>&1; then
+            if ! read_runs "$PROBE_WF"; then
               echo "The run history for $PROBE_WF could not be read, so whether $WATCHED is being probed is unknown." >> failures.txt
               continue
             fi
-            PLAST_AT="$(printf '%s' "$PRUNS" | jq -r '.workflow_runs[0].created_at // empty')"
-            if [ -z "$PLAST_AT" ]; then
+            if [ "$SEEN" -eq 0 ]; then
               echo "$PROBE_WF has never run, so $WATCHED is not being probed from here." >> failures.txt
-              continue
+            elif [ "$ENDED_AS" = "none" ]; then
+              echo "None of the last runs of $PROBE_WF came to an end, so $WATCHED is not being probed." >> failures.txt
+            elif [ "$ENDED_AS" != "success" ] && [ "$ENDED_AS" != "failure" ]; then
+              echo "$PROBE_WF last ended as '$ENDED_AS' at $ENDED_AT, which is no answer about the site, so $WATCHED is not being probed." >> failures.txt
+            elif [ "$ENDED_MIN" -gt "$MAX_SILENCE_MIN" ]; then
+              echo "$PROBE_WF last finished at $ENDED_AT, ${ENDED_MIN} minutes ago, against a limit of $MAX_SILENCE_MIN for a ten-minute schedule. $WATCHED is not being probed; the schedule is stalled, disabled, or refused, or its runs do not come to an end." >> failures.txt
             fi
-            PLAST_EPOCH="$(date -u -d "$PLAST_AT" +%s 2>/dev/null || echo '')"
-            PAGE_MIN=999999
-            [ -n "$PLAST_EPOCH" ] && PAGE_MIN=$(( ( NOW - PLAST_EPOCH ) / 60 ))
-            echo "$PROBE_WF last run: $PLAST_AT (${PAGE_MIN} min ago, limit 60)"
-            if [ "$PAGE_MIN" -gt 60 ]; then
-              echo "$PROBE_WF last ran $PLAST_AT, ${PAGE_MIN} minutes ago, against a limit of 60 for a ten-minute schedule. $WATCHED is not being probed; the schedule is stalled, disabled, or refused." >> failures.txt
-            fi
+            hung "$PROBE_WF"
           done
 
           # ---- C. is the domain still serving our published site --------------------
@@ -278,6 +312,22 @@ jobs:
           else
             gh issue create --title "$ISSUE_TITLE" --body-file issue-body.md
           fi
+
+      - name: Close the issue on recovery
+        id: close
+        if: steps.check.outputs.verdict == 'ok'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          EXISTING="$(gh issue list --state open --limit 200 --json number,title,author --jq "$OUR_ISSUE")"
+          if [ -z "$EXISTING" ]; then
+            echo "no open issue"
+            exit 0
+          fi
+          gh issue close "$EXISTING" --comment "Recovered: every question was answered as it should be at $(date -u +%Y-%m-%dT%H:%M:%SZ).
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
       - name: Fail the run so the schedule surfaces it
         id: fail
