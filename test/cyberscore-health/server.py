@@ -20,7 +20,6 @@ NAMES = {
     "GET /version.json": "version",
     # www.cyberscore.org
     "GET /api/health": "health",
-    "GET /api/benchmarks?domain=csnp.org": "industries",
     # portal.csnp.org and its API
     "POST /functions/v1/check-in": "checkin",
     "GET /rest/v1/events?select=id&limit=1": "events",
