@@ -82,14 +82,32 @@ mutate "redirect verdict removed, redirects fall through to not-serving" \
 mutate "the 000-on-failure fallback that yields 000000" \
   's/STATUS="\$\(curl -sS -o served -w .%\{http_code\}. --max-time 30 --max-filesize 10485760 "\$SITE\/\$WITNESS" 2>\/dev\/null\)"/STATUS="\$(curl -sS -o served -w \x27%{http_code}\x27 --max-time 30 --max-filesize 10485760 "\$SITE\/\$WITNESS" 2>\/dev\/null || echo 000)"/'
 
-mutate "the empty-status default removed" \
-  's/\n *STATUS="\$\{STATUS:-000\}"//'
+mutate "a request with no answer ends the check, as bash -e would have it" \
+  's/ \|\| \[ \$\? -eq 63 \] \|\| STATUS=000\n/\n/'
+
+mutate "an answer that broke off halfway counts as one" \
+  's/ \|\| \[ \$\? -eq 63 \] \|\| STATUS=000\n/ || true\n/'
+
+mutate "an answer that is too big reads as no answer" \
+  's/ \|\| \[ \$\? -eq 63 \]//'
 
 mutate "pages guard back to accepting any JSON, error bodies included" \
   's/jq -e .has\("commit"\). >\/dev\/null/jq -e . >\/dev\/null/'
 
 mutate "runs guard back to accepting any JSON" \
   "s/jq -e '\\.workflow_runs' >\\/dev\\/null/jq -e . >\\/dev\\/null/"
+
+mutate "the portal probe is not asked about" \
+  's/ "portal-health\.yml portal\.csnp\.org"//'
+
+mutate "the CyberScore probe is not asked about" \
+  's/ "cyberscore-health\.yml www\.cyberscore\.org"//'
+
+mutate "a probe may stand still for ever" \
+  's/if \[ "\$PAGE_MIN" -gt 60 \]/if false/'
+
+mutate "a probe that never ran is not mentioned" \
+  's/if \[ -z "\$PLAST_AT" \]; then\n *echo [^\n]*/if [ -z "\$PLAST_AT" ]; then/'
 
 mutate "monitor-health question removed" \
   's/if \[ "\$LAST_CONCLUSION" != "success" \]; then/if false; then/'
@@ -108,6 +126,15 @@ mutate "pages build status never checked" \
 
 mutate "verdict hardcoded to ok" \
   's/echo "verdict=drift" >> "\$GITHUB_OUTPUT"\n          else/echo "verdict=ok" >> "\$GITHUB_OUTPUT"\n          else/'
+
+mutate "a check that broke off goes unreported" \
+  's/!cancelled\(\) && //g'
+
+mutate "the report does not say that the check broke off" \
+  's/\n *\[ -n "\$VERDICT" \][^\n]*//'
+
+mutate "a stranger's issue stands in for ours" \
+  's/ and \.author\.is_bot//'
 
 echo ""
 echo "==================================================================="

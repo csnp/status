@@ -8,7 +8,7 @@
 # would pass a test that only asserted "drift".
 set -uo pipefail
 
-WF="$1"
+WF="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 HARNESS="$(cd "$(dirname "$0")" && pwd)"
 # One private root per run, removed on exit. Fixed /tmp paths are a symlink-attack
 # surface (CWE-377) and, more mundanely, they make two concurrent runs of this harness
@@ -82,7 +82,7 @@ run_case() {
   MAX_DATA_AGE_H="$MAX_DATA_AGE_H" \
   ISSUE_TITLE="t" \
   PATH="$STUBBIN:$PATH" \
-  bash "$CHECK" > case.log 2>&1
+  bash --noprofile --norc -eo pipefail "$CHECK" > case.log 2>&1   # GitHub's own command line
 
   local got; got="$(grep -o 'verdict=[a-z-]*' GITHUB_OUTPUT_FILE | tail -1 | cut -d= -f2)"
   local ok=1
@@ -102,8 +102,11 @@ run_case() {
   fi
 }
 
-good_runs()    { echo '{"workflow_runs":[{"conclusion":"success","created_at":"2026-08-05T12:00:00Z"}]}' > CASE_RUNS; echo '{"workflow_runs":[{"created_at":"2026-08-05T12:00:00Z"}]}' > CASE_RUNS_SUCCESS; }
-broken_runs()  { echo '{"workflow_runs":[{"conclusion":"failure","created_at":"2026-08-05T12:00:00Z"}]}' > CASE_RUNS; echo '{"workflow_runs":[{"created_at":"2026-06-17T01:14:00Z"}]}' > CASE_RUNS_SUCCESS; }
+PROBES="portal-health.yml cyberscore-health.yml"
+probe_ran()    { printf '{"workflow_runs":[{"created_at":"%s"}]}\n' "$(date -u -d "$2" +%Y-%m-%dT%H:%M:%SZ)" > "CASE_RUNS_$1"; }
+good_probes()  { for p in $PROBES; do probe_ran "$p" '-5 minutes'; done; }
+good_runs()    { echo '{"workflow_runs":[{"conclusion":"success","created_at":"2026-08-05T12:00:00Z"}]}' > CASE_RUNS; echo '{"workflow_runs":[{"created_at":"2026-08-05T12:00:00Z"}]}' > CASE_RUNS_SUCCESS; good_probes; }
+broken_runs()  { echo '{"workflow_runs":[{"conclusion":"failure","created_at":"2026-08-05T12:00:00Z"}]}' > CASE_RUNS; echo '{"workflow_runs":[{"created_at":"2026-06-17T01:14:00Z"}]}' > CASE_RUNS_SUCCESS; good_probes; }
 good_pages()   { printf '{"status":"built","commit":"%s","updated_at":"%s"}\n' "$PAGES_SHA" "$(date -u -d '-3 hours' +%Y-%m-%dT%H:%M:%SZ)" > CASE_PAGES; }
 fresh_pages()  { printf '{"status":"built","commit":"%s","updated_at":"%s"}\n' "$PAGES_SHA" "$(date -u -d '-2 minutes' +%Y-%m-%dT%H:%M:%SZ)" > CASE_PAGES; }
 serve_ok()     { git show HEAD:index.html > "$CTL/CASE_BODY"; echo 200 > "$CTL/CASE_STATUS"; }
@@ -158,6 +161,26 @@ run_case "run history unreadable, says so" "drift" "whether the monitor is runni
 rm -f CASE_GH_FAIL
 
 echo ""
+echo "B2. the two probes. One that has stopped reports nothing, and nothing reads as healthy."
+for P in $PROBES; do
+  case "$P" in portal-*) WATCHED=portal.csnp.org ;; *) WATCHED=www.cyberscore.org ;; esac
+  for OTHER in $PROBES; do [ "$OTHER" = "$P" ] || break; done
+
+  setup_repo 3; good_runs; good_pages; serve_ok; probe_ran "$P" '-59 minutes'
+  run_case "$P ran 59 minutes ago" "ok" ""
+
+  setup_repo 3; good_runs; good_pages; serve_ok; probe_ran "$P" '-61 minutes'
+  run_case "$P ran 61 minutes ago" "drift" "a ten-minute schedule. $WATCHED is not being probed" "$OTHER"
+
+  setup_repo 3; good_runs; good_pages; serve_ok; echo '{"workflow_runs":[]}' > "CASE_RUNS_$P"
+  run_case "$P never ran" "drift" "$P has never run, so $WATCHED is not being probed from here." "$OTHER"
+
+  setup_repo 3; good_runs; good_pages; serve_ok; echo "$P/runs" > CASE_GH_FAIL
+  run_case "$P history unreadable, says so" "drift" "The run history for $P could not be read" "$OTHER"
+  rm -f CASE_GH_FAIL
+done
+
+echo ""
 echo "C. the domain. The redirect case is the one that must not read as a content fault."
 setup_repo 3
 good_runs; good_pages; serve_ok; echo 307 > "$CTL/CASE_STATUS"
@@ -170,6 +193,11 @@ run_case "domain answers 404" "drift" "answered HTTP 404" "a redirect"
 setup_repo 3
 good_runs; good_pages; serve_ok; echo "changed bytes" > "$CTL/CASE_BODY"
 run_case "served bytes differ, build old" "drift" "does not match the one committed"
+
+# More than the check is willing to download is an answer too, and a wrong one.
+setup_repo 3
+good_runs; good_pages; serve_ok; head -c 10485761 /dev/zero > "$CTL/CASE_BODY"
+run_case "served bytes are over the size limit" "drift" "does not match the one committed" "never completed"
 
 setup_repo 3
 good_runs; fresh_pages; serve_ok; echo "changed bytes" > "$CTL/CASE_BODY"
@@ -229,11 +257,8 @@ run_case "runs error body with a ZERO exit still refused" "drift" "whether the m
 rm -f CASE_RUNS_ERR
 
 echo ""
-echo "D1. curl itself produces nothing, which is not the same as curl reporting 000."
-# A shim that exits without printing leaves the command substitution empty. Without the
-# ${STATUS:-000} default that empty value reaches the numeric comparisons and falls
-# through to "answered HTTP " with nothing after it. The guard has to be reachable by a
-# case or it is not a guard, it is a comment.
+echo "D. no answer. GitHub runs the check with bash -e, which ends it at the first command"
+echo "that fails, and a request without an answer is one. It has to be reported all the same."
 setup_repo 3
 good_runs; good_pages; serve_ok
 mkdir -p "$NOCURL"
@@ -243,12 +268,51 @@ OLD_STUBBIN="$STUBBIN"; STUBBIN="$NOCURL:$STUBBIN"
 run_case "curl produces no status at all" "drift" "never completed"
 STUBBIN="$OLD_STUBBIN"
 
-echo ""
-echo "D2. unreachable. The server is stopped so the request genuinely never completes."
+# An answer that stops halfway arrives with code 200 and half the bytes. Read as an answer,
+# it would say that another repository holds the domain.
+setup_repo 3
+good_runs; good_pages; serve_ok; touch "$CTL/CASE_CUT"
+run_case "domain breaks off halfway" "drift" "never completed" "does not match the one committed"
+rm -f "$CTL/CASE_CUT"
+
+# The server is stopped so the request genuinely never completes.
 setup_repo 3
 good_runs; good_pages; serve_ok
 kill $SRV 2>/dev/null; sleep 1
 run_case "domain unreachable is 000, not 000000" "drift" "never completed"
+
+echo ""
+echo "E. what is done with a verdict. The stand-in for gh is the one the health probes use."
+cp "$HARNESS/../cyberscore-health/gh-stub" "$STUBBIN/gh"
+report_case() { # report_case <name> <verdict> <open issues> <call it should make> <line it should post>
+  setup_repo 3; echo "$3" > issues.json
+  [ "$2" = none ] || echo "something is wrong" > failures.txt
+  VERDICT="${2#none}" GITHUB_REPOSITORY=csnp/status GH_TOKEN=x PATH="$STUBBIN:$PATH" \
+    bash --noprofile --norc -eo pipefail "$ROOT/report.sh" > case.log 2>&1
+  if [ $? = 0 ] && [ "$(cat gh.log 2>/dev/null)" = "$4" ] && grep -qxF -- "$5" posted-*.md 2>/dev/null; then
+    PASS=$((PASS+1)); printf '  PASS  %s\n' "$1"
+  else
+    FAIL=$((FAIL+1)); FAILED_CASES+=("$1"); printf '  FAIL  %s\n' "$1"
+    echo "        wanted: $4 | $5"; echo "        got:    $(cat gh.log 2>/dev/null) | $(head -2 posted-*.md 2>/dev/null | tr '\n' ' ')"; tail -3 case.log | sed 's/^/        /'
+  fi
+}
+python3 "$HARNESS/extract.py" "$WF" run report > "$ROOT/report.sh" || { echo "EXTRACT FAILED"; exit 1; }
+OPENS="issue create --title $ISSUE_TITLE --body-file issue-body.md"
+CUTSHORT="- The check stopped before it finished, so a question that is not answered here was not asked."
+report_case "opens an issue" "drift" '[]' "$OPENS" "- something is wrong"
+report_case "our own open issue gets a comment instead" "drift" \
+  "[{\"number\":7,\"title\":\"$ISSUE_TITLE\",\"author\":{\"is_bot\":true}}]" "issue comment 7 --body-file issue-body.md" "- something is wrong"
+report_case "a stranger's issue does not stand in for ours" "drift" \
+  "[{\"number\":7,\"title\":\"$ISSUE_TITLE\",\"author\":{\"is_bot\":false}}]" "$OPENS" "- something is wrong"
+report_case "a check that broke off is reported, and says so" "none" '[]' "$OPENS" "$CUTSHORT"
+for STEP in report fail; do
+  # Without "!cancelled()" GitHub skips the step when the check itself broke off.
+  CONDITION="$(python3 "$HARNESS/extract.py" "$WF" if "$STEP")"
+  case "$CONDITION" in
+    *'!cancelled()'*"steps.check.outputs.verdict != 'ok'"*) PASS=$((PASS+1)); printf '  PASS  %s\n' "$STEP also runs when the check broke off" ;;
+    *) FAIL=$((FAIL+1)); FAILED_CASES+=("$STEP when the check broke off"); printf '  FAIL  %s: %s\n' "$STEP also runs when the check broke off" "$CONDITION" ;;
+  esac
+done
 
 echo ""
 echo "==================================================================="
