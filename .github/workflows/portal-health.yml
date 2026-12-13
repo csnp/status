@@ -6,6 +6,10 @@
 # this repository, and fails the run. The first ok verdict while that issue is open comments the
 # recovery time and closes it, so the issue's lifetime is the incident's lifetime.
 #
+# A predicate that fails is asked twice more, 20 seconds apart, and counts only if it fails every
+# time, so one slow answer does not open an issue. A request that gets no answer fails like any
+# other, and a probe that stops before it has finished is reported too.
+#
 # This workflow lives here, in the public status repository, and not in the portal repository it
 # watches, on purpose. GitHub bills every job as a whole minute however short it is, and a private
 # repository's jobs draw on the organisation's shared included minutes. From 2026-09-08 to
@@ -20,6 +24,8 @@
 # REST read asks for one event id, which is public. The anon key is the browser bundle's public
 # key, held as a repository secret so it is not written into this file; the probe fails, never
 # skips, when the secret is absent.
+#
+# test/portal-health/ runs the steps below against a stand-in.
 
 name: Portal health
 
@@ -40,59 +46,100 @@ concurrency:
 jobs:
   probe:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       SITE: https://portal.csnp.org
       API: https://yciegikykkpdbahppgwg.supabase.co
+      ROUNDS: 3
+      WAIT_S: 20
       ISSUE_TITLE: 'portal.csnp.org is not healthy'
       # The org owner. The status assignee in .upptimerc.yml was a laptop login, not a
       # GitHub user, until 2026-09-16; both name the same person now.
       ASSIGNEE: thebenignhacker
+      # Which open issue is ours: the title, and opened by a workflow. Anyone can open an
+      # issue here with the same title. It must not stand in for ours, or be closed by us.
+      OUR_ISSUE: 'map(select(.title == env.ISSUE_TITLE and .author.is_bot)) | .[0].number // empty'
     steps:
       - name: Probe the four predicates
         id: check
+        timeout-minutes: 5
         shell: bash
         env:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
           set -uo pipefail
-          : > detail.txt
-          fail() { printf '%s\n' "$1" >> detail.txt; }
-          # curl -w prints 000 itself when a request never completes, so the fallbacks below only
-          # cover curl failing to execute; an `|| echo 000` would concatenate to 000000.
+          fail() { printf '%s\n' "$1" >> detail.txt; holds=no; }
+
+          # ask <what> <curl's own arguments>: the code and the time of one answer. An answer
+          # that never came, or broke off halfway, is no answer, and that is a failure.
+          ask() {
+            local what="$1" seen
+            shift
+            rm -f body
+            if ! seen=$(curl -sS -o body -w '%{http_code} %{time_total}' --max-time 10 "$@"); then
+              echo "$what -> no answer"
+              fail "$what did not answer."
+              return 1
+            fi
+            code=${seen% *}
+            ms=$(awk -v s="${seen#* }" 'BEGIN { printf "%d", s * 1000 }')
+            echo "$what -> $code in ${ms}ms"
+            holds=yes
+          }
 
           # 1. The page answers 200 under 2 s.
-          t0=$(date +%s%N)
-          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$SITE/" 2>/dev/null); code=${code:-000}
-          ms=$(( ( $(date +%s%N) - t0 ) / 1000000 ))
-          echo "GET / -> $code in ${ms}ms"
-          [ "$code" = "200" ] || fail "GET $SITE/ answered HTTP $code (expected 200)."
-          [ "$ms" -lt 2000 ] || fail "GET $SITE/ took ${ms}ms (expected under 2000)."
+          page() {
+            ask "GET $SITE/" "$SITE/" || return 1
+            [ "$code" = "200" ] || fail "GET $SITE/ answered HTTP $code (expected 200)."
+            [ "$ms" -lt 2000 ] || fail "GET $SITE/ took ${ms}ms (expected under 2000)."
+          }
 
           # 2. The build says what it is.
-          body=$(curl -sS --max-time 10 "$SITE/version.json" 2>/dev/null || true)
-          commit=$(printf '%s' "$body" | jq -r '.commit // empty' 2>/dev/null || true)
-          echo "version.json commit: ${commit:-<none>}"
-          if ! [[ "$commit" =~ ^[0-9a-f]{7,40}$ ]]; then fail "$SITE/version.json is missing or carries no commit (the SPA fallback answered, or the build did not stamp)."; fi
+          build() {
+            ask "GET $SITE/version.json" "$SITE/version.json" || return 1
+            commit=$(jq -r '.commit // empty' body 2>/dev/null || true)
+            if [[ "$commit" =~ ^[0-9a-f]{7,40}$ ]]; then echo "version.json commit: $commit"
+            else fail "$SITE/version.json is missing or carries no commit (the SPA fallback answered, or the build did not stamp)."; fi
+          }
 
           # 3. The check-in runtime is alive: an empty, credential-less body is refused by the
           #    function itself (401) before it reads anything.
-          t0=$(date +%s%N)
-          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -X POST "$API/functions/v1/check-in" -H 'Content-Type: application/json' -d '{}' 2>/dev/null); code=${code:-000}
-          ms=$(( ( $(date +%s%N) - t0 ) / 1000000 ))
-          echo "POST check-in {} -> $code in ${ms}ms"
-          [ "$code" = "401" ] || fail "POST $API/functions/v1/check-in {} answered HTTP $code (expected 401 from the authorised function)."
-          [ "$ms" -lt 1500 ] || fail "POST check-in took ${ms}ms (expected under 1500)."
+          checkin() {
+            ask "POST $API/functions/v1/check-in {}" -X POST "$API/functions/v1/check-in" -H 'Content-Type: application/json' -d '{}' || return 1
+            [ "$code" = "401" ] || fail "POST $API/functions/v1/check-in {} answered HTTP $code (expected 401 from the authorised function)."
+            [ "$ms" -lt 1500 ] || fail "POST check-in took ${ms}ms (expected under 1500)."
+          }
 
           # 4. REST answers the anon key with one public event id.
-          if [ -z "${SUPABASE_ANON_KEY:-}" ]; then
-            fail "The SUPABASE_ANON_KEY repository secret is not set, so the REST probe could not run. Set it (the browser bundle's public anon key) and re-run; an unrun probe is not a pass."
-          else
-            code=$(curl -sS -o rest.json -w '%{http_code}' --max-time 10 "$API/rest/v1/events?select=id&limit=1" -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $SUPABASE_ANON_KEY" 2>/dev/null); code=${code:-000}
-            echo "GET rest/v1/events?select=id&limit=1 -> $code"
+          rest() {
+            if [ -z "${SUPABASE_ANON_KEY:-}" ]; then
+              fail "The SUPABASE_ANON_KEY repository secret is not set, so the REST probe could not run. Set it (the browser bundle's public anon key) and re-run; an unrun probe is not a pass."
+              return 1
+            fi
+            ask "GET $API/rest/v1/events?select=id&limit=1 with the anon key" "$API/rest/v1/events?select=id&limit=1" -H "apikey: $SUPABASE_ANON_KEY" -H "Authorization: Bearer $SUPABASE_ANON_KEY" || return 1
             [ "$code" = "200" ] || fail "GET $API/rest/v1/events?select=id&limit=1 with the anon key answered HTTP $code (expected 200)."
-          fi
+          }
 
-          if [ -s detail.txt ]; then
+          left="page build checkin rest"
+          for ((round = 1; round <= ROUNDS; round++)); do
+            [ "$round" -eq 1 ] || sleep "$WAIT_S"
+            echo "round $round: $left"
+            asking=$left
+            left=""
+            : > detail.txt
+            for predicate in $asking; do
+              holds="not asked"
+              # Inside an "if" on purpose. GitHub runs this with `bash -e`, which ends a script
+              # at the first command that fails, and a request without an answer is one. Outside
+              # an "if" the probe would end here, with no verdict and nobody told.
+              if "$predicate" && [ "$holds" = yes ]; then continue; fi
+              [ "$holds" != "not asked" ] || fail "The predicate called $predicate was not asked."
+              left="$left $predicate"
+            done
+            [ -n "$left" ] || break
+          done
+
+          if [ -n "$left" ]; then
             echo "verdict=unhealthy" >> "$GITHUB_OUTPUT"
           else
             echo "verdict=ok" >> "$GITHUB_OUTPUT"
@@ -101,18 +148,25 @@ jobs:
       # There is no checkout step (the probe reads nothing from this repository), so every gh
       # call names the repository: without a working tree gh cannot infer it and fails with
       # "not a git repository". Measured on the first dispatch, 2026-09-16.
+      #
+      # "!cancelled()" because GitHub otherwise skips a step once an earlier one has failed, and
+      # a probe that broke off is exactly what must not pass in silence.
       - name: Report
-        if: steps.check.outputs.verdict != 'ok'
+        id: report
+        if: ${{ !cancelled() && steps.check.outputs.verdict != 'ok' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          VERDICT: ${{ steps.check.outputs.verdict }}
         run: |
           set -euo pipefail
+          # The probe writes its verdict last, so without one it broke off before the end.
+          [ -n "$VERDICT" ] || echo "The probe stopped before it finished, so a predicate that is not named here was not asked." >> detail.txt
           DETAIL="$(cat detail.txt 2>/dev/null || echo 'The probe produced no detail, which is itself a defect worth reporting.')"
-          EXISTING="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$ISSUE_TITLE\" in:title" --json number --jq '.[0].number // empty')"
+          EXISTING="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title,author --jq "$OUR_ISSUE")"
           {
             echo "$DETAIL"
             echo
-            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
             echo "What to check, in this order:"
             echo "1. Is it the domain or the app: \`curl -sI $SITE/\` and \`curl -s $SITE/version.json\`."
@@ -127,17 +181,18 @@ jobs:
           fi
 
       - name: Close the issue on recovery
+        id: close
         if: steps.check.outputs.verdict == 'ok'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          EXISTING="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$ISSUE_TITLE\" in:title" --json number --jq '.[0].number // empty')"
+          EXISTING="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title,author --jq "$OUR_ISSUE")"
           if [ -n "$EXISTING" ]; then
             {
               echo "Recovered: all four predicates passed at $(date -u +%Y-%m-%dT%H:%M:%SZ)."
               echo
-              echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             } > recovery.md
             gh issue close -R "$GITHUB_REPOSITORY" "$EXISTING" --comment "$(cat recovery.md)"
             echo "closed #$EXISTING"
@@ -146,7 +201,8 @@ jobs:
           fi
 
       - name: Fail the run so the schedule surfaces it
-        if: steps.check.outputs.verdict != 'ok'
+        id: fail
+        if: ${{ !cancelled() && steps.check.outputs.verdict != 'ok' }}
         run: |
           echo "::error::$(tr '\n' ' ' < detail.txt 2>/dev/null || echo 'no detail recorded')"
           exit 1

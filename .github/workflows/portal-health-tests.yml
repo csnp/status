@@ -1,0 +1,42 @@
+# Keep the portal probe honest. The cases prove that it reports correctly, and the mutations
+# prove that the cases would notice if it stopped. What both health probes share is in
+# test/cyberscore-health/, so a change there runs these too.
+
+name: Portal health tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/portal-health.yml'
+      - '.github/workflows/portal-health-tests.yml'
+      - 'test/portal-health/**'
+      - 'test/cyberscore-health/**'
+  pull_request:
+    paths:
+      - '.github/workflows/portal-health.yml'
+      - '.github/workflows/portal-health-tests.yml'
+      - 'test/portal-health/**'
+      - 'test/cyberscore-health/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install what the harness needs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-yaml
+
+      - name: The probe reports correctly
+        run: bash test/portal-health/cases.sh .github/workflows/portal-health.yml
+
+      - name: The cases would notice if it stopped
+        run: bash test/portal-health/mutations.sh .github/workflows/portal-health.yml
