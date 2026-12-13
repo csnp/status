@@ -1,0 +1,201 @@
+# Is www.cyberscore.org working right now? Asked from outside, about every ten minutes.
+#
+# Working means four answers: the home page arrives in under 2 seconds, the site says which
+# version it is running, its own health check says ok, and its industry averages list the 9
+# industries and count at least one website. An answer that did not arrive is a failure,
+# never a pass.
+#
+# A question that fails is asked twice more, 20 seconds apart, and counts only if it fails
+# every time, so one slow answer does not open an issue. When one counts, this opens one
+# issue here and assigns it. While that issue is open, each failing run adds a comment, and
+# the first run that passes says so and closes it.
+#
+# All four answers are public, so no key is stored here. The probe reads nothing from this
+# repository, so there is no checkout, and it commits nothing.
+#
+# test/cyberscore-health/ runs the steps below against a stand-in site.
+
+name: CyberScore health
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: cyberscore-health
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SITE: https://www.cyberscore.org
+      MAX_SECONDS: 2
+      INDUSTRIES: 9
+      ROUNDS: 3
+      WAIT_S: 20
+      ISSUE_TITLE: 'www.cyberscore.org is not healthy'
+      ASSIGNEE: thebenignhacker
+      # Which open issue is ours: the title, and opened by a workflow. Anyone can open an
+      # issue here with the same title. It must not stand in for ours, or be closed by us.
+      OUR_ISSUE: 'map(select(.title == env.ISSUE_TITLE and .author.is_bot)) | .[0].number // empty'
+    steps:
+      - name: Ask the four questions
+        id: check
+        timeout-minutes: 5
+        run: |
+          set -u
+
+          # ask <path> <its name>: did the site answer in full, with 200? An answer that
+          # never came, or broke off halfway, is no answer.
+          ask() {
+            local seen
+            rm -f body
+            why="$2 did not answer"
+            seen=$(curl -sS -A csnp-status-probe/1 --max-time 10 -o body -w '%{http_code} %{time_total}' "$SITE$1") || return 1
+            code=${seen% *}
+            ms=$(awk -v s="${seen#* }" 'BEGIN { printf "%d", s * 1000 }')
+            why="$2 answered with code $code instead of 200"
+            [ "$code" = 200 ]
+          }
+
+          # Each question is true only when the right answer was seen. "why" is what the
+          # issue will say if it is not.
+          home() {
+            ask / "the home page" || return 1
+            why="the home page took $MAX_SECONDS seconds or more"
+            [ "$ms" -lt $((MAX_SECONDS * 1000)) ]
+          }
+          version() {
+            ask /version.json "the version file" || return 1
+            why="the site did not say which version it is running"
+            [[ $(jq -r '.commit // empty' body 2>/dev/null) =~ ^[0-9a-f]{40}$ ]]
+          }
+          health() {
+            local answered=yes
+            ask /api/health "the health check" || answered=no
+            # The site answers 503 and "down" when its database does not answer it.
+            if jq -e '.status == "down"' body >/dev/null 2>&1; then
+              why="the site says it cannot reach its database"
+              return 1
+            fi
+            [ "$answered" = yes ] || return 1
+            why="the health check did not say ok"
+            jq -e '.status == "ok"' body >/dev/null 2>&1
+          }
+          industries() {
+            # The industries are read with the key that every visitor's browser holds, and the
+            # number of websites with the key that only the server holds. Together they show
+            # that both keys work. What is said about csnp.org itself is not looked at.
+            ask '/api/benchmarks?domain=csnp.org' "the industry averages" || return 1
+            why="the industry averages did not list $INDUSTRIES industries"
+            jq -e --argjson n "$INDUSTRIES" '(.industries | type) == "array" and (.industries | length) == $n' body >/dev/null 2>&1 || return 1
+            why="the industry averages did not say how many websites they count"
+            jq -e '(.distribution.total | type) == "number" and .distribution.total >= 1' body >/dev/null 2>&1
+          }
+
+          left="home version health industries"
+          for ((round = 1; round <= ROUNDS; round++)); do
+            [ "$round" -eq 1 ] || sleep "$WAIT_S"
+            asking=$left
+            left=""
+            silent=0
+            : > failed
+            for question in $asking; do
+              code=none
+              ms=-
+              why="the question called $question was not asked"
+              # Inside an "if" on purpose. GitHub runs this with `bash -e`, which ends a script
+              # at the first command that fails, and a request without an answer is one. Outside
+              # an "if" the script would end here, with no verdict and nobody told.
+              if "$question"; then
+                echo "round $round, $question: ok (code $code, $ms ms)"
+              else
+                echo "round $round, $question: $why (code $code, $ms ms)"
+                echo "$why" >> failed
+                left="$left $question"
+                [ "$code" != none ] || silent=$((silent + 1))
+              fi
+            done
+            [ -n "$left" ] || break
+          done
+
+          if [ -z "$left" ]; then
+            echo "verdict=ok" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$silent" -eq 4 ]; then
+            echo "The CyberScore website did not answer." > sentence.txt
+          else
+            awk '{ all = all (NR > 1 ? "; " : "") $0 } END { printf "CyberScore failed %d of its 4 checks: %s.\n", NR, all }' failed > sentence.txt
+          fi
+          echo "verdict=unhealthy" >> "$GITHUB_OUTPUT"
+
+      # "!cancelled()" because GitHub otherwise skips a step once an earlier one has failed,
+      # and a check that broke off is exactly what must not pass in silence.
+      - name: Report
+        id: report
+        if: ${{ !cancelled() && steps.check.outputs.verdict != 'ok' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          now=$(date -u '+%Y-%m-%d %H:%M UTC')
+          record="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          # The check writes its sentence last, so without one it broke off before the end.
+          [ -s sentence.txt ] || echo "The check of CyberScore stopped before it finished, so whether the site works is not known." > sentence.txt
+          ours=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title,author --jq "$OUR_ISSUE")
+          if [ -n "$ours" ]; then
+            cat > comment.md <<EOF
+          $(cat sentence.txt)
+
+          Checked again at $now. Full record: $record
+          EOF
+            gh issue comment -R "$GITHUB_REPOSITORY" "$ours" --body-file comment.md
+          else
+            cat > issue.md <<EOF
+          $(cat sentence.txt)
+
+          What to check, in this order:
+
+          1. Open $SITE/scan/business?domain=csnp.org and wait for a score. If one appears, visitors can use the site. The next check, usually within half an hour, closes this issue if all is well again.
+          2. If no score appears, look at https://www.vercel-status.com (it runs the site) and https://status.supabase.com (it holds the data). If one of them reports a problem, wait until it says the problem is solved.
+          3. If neither does, or this issue is still open after an hour, send this link to the person who maintains the site: $record
+
+          Checked at $now.
+          EOF
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --assignee "$ASSIGNEE" --body-file issue.md
+          fi
+
+      - name: Close the issue on recovery
+        id: close
+        if: steps.check.outputs.verdict == 'ok'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          now=$(date -u '+%Y-%m-%d %H:%M UTC')
+          record="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          ours=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 200 --json number,title,author --jq "$OUR_ISSUE")
+          if [ -z "$ours" ]; then
+            echo "no open issue"
+            exit 0
+          fi
+          gh issue close -R "$GITHUB_REPOSITORY" "$ours" --comment "CyberScore is working again. All four checks passed.
+
+          Checked at $now. Full record: $record"
+
+      - name: Fail the run, so that a failed check is never a green tick
+        id: fail
+        if: ${{ !cancelled() && steps.check.outputs.verdict != 'ok' }}
+        run: |
+          echo "::error::$(cat sentence.txt)"
+          exit 1
