@@ -103,14 +103,47 @@ mutate "the portal probe is not asked about" \
 mutate "the CyberScore probe is not asked about" \
   's/ "cyberscore-health\.yml www\.cyberscore\.org"//'
 
-mutate "a probe may stand still for ever" \
-  's/if \[ "\$PAGE_MIN" -gt 60 \]/if false/'
-
 mutate "a probe that never ran is not mentioned" \
-  's/if \[ -z "\$PLAST_AT" \]; then\n *echo [^\n]*/if [ -z "\$PLAST_AT" ]; then/'
+  's/(if \[ "\$SEEN" -eq 0 \]; then\n *)echo [^\n]*/$1true/'
 
 mutate "monitor-health question removed" \
-  's/if \[ "\$LAST_CONCLUSION" != "success" \]; then/if false; then/'
+  's/elif \[ "\$ENDED_AS" != "success" \]; then/elif false; then/'
+
+mutate "the newest run is judged, still going or not" \
+  's/select\(\.status == "completed" and /select(/'
+
+mutate "a run cancelled while it waited is judged" \
+  's/ and \.conclusion != "cancelled"//'
+
+mutate "a run started by hand is judged" \
+  's/event=schedule&//'
+
+mutate "nothing has to have ended lately" \
+  's/MAX_SILENCE_MIN: 60/MAX_SILENCE_MIN: 999999/'
+
+mutate "a pause longer than the limit is passed over" \
+  's/elif \[ "\$ENDED_MIN" -gt "\$MAX_SILENCE_MIN" \]; then/elif false; then/g'
+
+mutate "a run counts from when it began" \
+  's/max_by\(\.updated_at\) \| if \. == null then "none never" else "\\\(\.conclusion\) \\\(\.updated_at\)"/max_by(.updated_at) | if . == null then "none never" else "\\(.conclusion) \\(.created_at)"/'
+
+mutate "a run may go on for ever" \
+  's/MAX_RUN_MIN: 15/MAX_RUN_MIN: 999999/'
+
+mutate "only the newest open run is looked at" \
+  's/\| \.created_at\] \| min \/\/ empty/| .created_at] | max \/\/ empty/'
+
+mutate "a hung run is passed over for the monitor" \
+  's/\n *hung uptime\.yml//'
+
+mutate "a hung run is passed over for the probes" \
+  's/\n *hung "\$PROBE_WF"//'
+
+mutate "runs that never end are passed over" \
+  's/if \[ "\$ENDED_AS" = "none" \]; then/if false; then/g; s/none never/success never/; s/else echo 999999/else echo 0/'
+
+mutate "any end of a probe is an answer" \
+  's/elif \[ "\$ENDED_AS" != "success" \] && \[ "\$ENDED_AS" != "failure" \]; then/elif false; then/'
 
 mutate "CDN window widened so a real mismatch is always excused" \
   's/if \[ "\$PAGES_AGE_MIN" -lt 30 \]; then/if [ "\$PAGES_AGE_MIN" -lt 999999 ]; then/'
@@ -132,6 +165,12 @@ mutate "a check that broke off goes unreported" \
 
 mutate "the report does not say that the check broke off" \
   's/\n *\[ -n "\$VERDICT" \][^\n]*//'
+
+mutate "the issue stays open after a recovery" \
+  's/gh issue close "\$EXISTING" --comment/true/'
+
+mutate "a check that did not pass closes the issue" \
+  "s/if: steps\\.check\\.outputs\\.verdict == 'ok'/if: always()/"
 
 mutate "a stranger's issue stands in for ours" \
   's/ and \.author\.is_bot//'

@@ -103,10 +103,20 @@ run_case() {
 }
 
 PROBES="portal-health.yml cyberscore-health.yml"
-probe_ran()    { printf '{"workflow_runs":[{"created_at":"%s"}]}\n' "$(date -u -d "$2" +%Y-%m-%dT%H:%M:%SZ)" > "CASE_RUNS_$1"; }
-good_probes()  { for p in $PROBES; do probe_ran "$p" '-5 minutes'; done; }
-good_runs()    { echo '{"workflow_runs":[{"conclusion":"success","created_at":"2026-08-05T12:00:00Z"}]}' > CASE_RUNS; echo '{"workflow_runs":[{"created_at":"2026-08-05T12:00:00Z"}]}' > CASE_RUNS_SUCCESS; good_probes; }
-broken_runs()  { echo '{"workflow_runs":[{"conclusion":"failure","created_at":"2026-08-05T12:00:00Z"}]}' > CASE_RUNS; echo '{"workflow_runs":[{"created_at":"2026-06-17T01:14:00Z"}]}' > CASE_RUNS_SUCCESS; good_probes; }
+# runs <workflow> <run>...: its history, newest first. A run is how it ended (or "going"), how
+# many minutes ago it began and how many it ended, and what started it unless the schedule did.
+runs() {
+  local wf="$1" r how began ended by list="" ago; shift
+  ago() { date -u -d "-$1 minutes" +%Y-%m-%dT%H:%M:%SZ; }
+  for r in "$@"; do
+    read -r how began ended by <<< "$r"
+    if [ "$how" = going ]; then how='"status":"in_progress","conclusion":null'; ended="$began"
+    else how="\"status\":\"completed\",\"conclusion\":\"$how\""; fi
+    list="$list,{$how,\"event\":\"${by:-schedule}\",\"created_at\":\"$(ago "$began")\",\"updated_at\":\"$(ago "$ended")\"}"
+  done
+  echo "{\"workflow_runs\":[${list#,}]}" > "CASE_RUNS_$wf"
+}
+good_runs()    { for w in uptime.yml $PROBES; do runs "$w" "success 6 5" "success 16 15"; done; }
 good_pages()   { printf '{"status":"built","commit":"%s","updated_at":"%s"}\n' "$PAGES_SHA" "$(date -u -d '-3 hours' +%Y-%m-%dT%H:%M:%SZ)" > CASE_PAGES; }
 fresh_pages()  { printf '{"status":"built","commit":"%s","updated_at":"%s"}\n' "$PAGES_SHA" "$(date -u -d '-2 minutes' +%Y-%m-%dT%H:%M:%SZ)" > CASE_PAGES; }
 serve_ok()     { git show HEAD:index.html > "$CTL/CASE_BODY"; echo 200 > "$CTL/CASE_STATUS"; }
@@ -152,11 +162,57 @@ fi
 echo ""
 echo "B. the monitor itself"
 setup_repo 3
-broken_runs; good_pages; serve_ok
-run_case "uptime.yml failing" "drift" "last finished 'failure'"
+good_runs; good_pages; serve_ok; runs uptime.yml "failure 6 5" "success 16 15"
+run_case "uptime.yml failing" "drift" "last finished 'failure'" "last succeeded at unknown"
+
+# A run that is still going has not failed. The newest one that ended is the one to judge.
+setup_repo 3
+good_runs; good_pages; serve_ok; runs uptime.yml "going 0" "success 6 5"
+run_case "uptime.yml going, the last one succeeded" "ok" ""
 
 setup_repo 3
-good_runs; good_pages; serve_ok; echo "runs?per_page" > CASE_GH_FAIL
+good_runs; good_pages; serve_ok; runs uptime.yml "going 0" "failure 6 5" "success 16 15"
+run_case "uptime.yml going, the last one failed" "drift" "last finished 'failure'"
+
+# GitHub cancels a run that waits when a newer one joins the queue. That is no end either.
+setup_repo 3
+good_runs; good_pages; serve_ok; runs uptime.yml "cancelled 3 2" "success 6 5"
+run_case "uptime.yml cancelled while it waited" "ok" ""
+
+setup_repo 3
+good_runs; good_pages; serve_ok; runs uptime.yml "failure 3 2 workflow_dispatch" "success 6 5"
+run_case "uptime.yml failed when started by hand" "ok" ""
+
+setup_repo 3
+good_runs; good_pages; serve_ok; runs uptime.yml "going $MAX_RUN_MIN" "success $(( MAX_RUN_MIN + 5 )) $(( MAX_RUN_MIN + 4 ))"
+run_case "uptime.yml going for ${MAX_RUN_MIN} minutes" "ok" ""
+
+setup_repo 3
+good_runs; good_pages; serve_ok; runs uptime.yml "going 1" "going $(( MAX_RUN_MIN + 1 ))" "success 30 29"
+run_case "uptime.yml going for $(( MAX_RUN_MIN + 1 )) minutes" "drift" "A run of uptime.yml that began $(( MAX_RUN_MIN + 1 )) minutes ago has not come to an end"
+
+setup_repo 3
+good_runs; good_pages; serve_ok; runs uptime.yml "success $(( MAX_SILENCE_MIN + 1 )) $(( MAX_SILENCE_MIN - 1 ))"
+run_case "uptime.yml last ended $(( MAX_SILENCE_MIN - 1 )) minutes ago" "ok" ""
+
+setup_repo 3
+good_runs; good_pages; serve_ok; runs uptime.yml "success $(( MAX_SILENCE_MIN + 2 )) $(( MAX_SILENCE_MIN + 1 ))"
+run_case "uptime.yml last ended $(( MAX_SILENCE_MIN + 1 )) minutes ago" "drift" "No run of the uptime monitor's own workflow has finished in the last $MAX_SILENCE_MIN minutes"
+
+setup_repo 3
+good_runs; good_pages; serve_ok; runs uptime.yml "going 2" "cancelled 8 7"
+run_case "uptime.yml never came to an end" "drift" "None of the last runs of the uptime monitor's own workflow came to an end"
+
+# Both limits come from measured runs. Below the longest one seen they would cry wolf, and
+# far above it they would say nothing.
+for L in "MAX_RUN_MIN 10 60" "MAX_SILENCE_MIN 45 180"; do
+  set -- $L
+  if [ "${!1}" -gt "$2" ] && [ "${!1}" -le "$3" ]; then PASS=$((PASS+1)); printf '  PASS  %-46s %s\n' "$1 above $2 and at most $3" "${!1}"
+  else FAIL=$((FAIL+1)); FAILED_CASES+=("$1 out of range"); printf '  FAIL  %-46s %s\n' "$1 above $2 and at most $3" "${!1}"; fi
+done
+
+setup_repo 3
+good_runs; good_pages; serve_ok; echo "runs?event" > CASE_GH_FAIL
 run_case "run history unreadable, says so" "drift" "whether the monitor is running is unknown"
 rm -f CASE_GH_FAIL
 
@@ -166,11 +222,29 @@ for P in $PROBES; do
   case "$P" in portal-*) WATCHED=portal.csnp.org ;; *) WATCHED=www.cyberscore.org ;; esac
   for OTHER in $PROBES; do [ "$OTHER" = "$P" ] || break; done
 
-  setup_repo 3; good_runs; good_pages; serve_ok; probe_ran "$P" '-59 minutes'
-  run_case "$P ran 59 minutes ago" "ok" ""
+  setup_repo 3; good_runs; good_pages; serve_ok; runs "$P" "success $(( MAX_SILENCE_MIN + 1 )) $(( MAX_SILENCE_MIN - 1 ))"
+  run_case "$P ended $(( MAX_SILENCE_MIN - 1 )) minutes ago" "ok" ""
 
-  setup_repo 3; good_runs; good_pages; serve_ok; probe_ran "$P" '-61 minutes'
-  run_case "$P ran 61 minutes ago" "drift" "a ten-minute schedule. $WATCHED is not being probed" "$OTHER"
+  setup_repo 3; good_runs; good_pages; serve_ok; runs "$P" "success $(( MAX_SILENCE_MIN + 2 )) $(( MAX_SILENCE_MIN + 1 ))"
+  run_case "$P ended $(( MAX_SILENCE_MIN + 1 )) minutes ago" "drift" "a ten-minute schedule. $WATCHED is not being probed" "$OTHER"
+
+  # A probe that says the site is down has done its work, and has reported it itself.
+  setup_repo 3; good_runs; good_pages; serve_ok; runs "$P" "going 0" "failure 6 5"
+  run_case "$P going, the last one found the site down" "ok" ""
+
+  # Always starting and never ending: each run hangs until it is cut off, and the next begins.
+  setup_repo 3; good_runs; good_pages; serve_ok
+  runs "$P" "going 4" "cancelled 16 6" "cancelled 28 18" "cancelled 40 30" "cancelled 52 42" "cancelled 64 54" "success 76 75"
+  run_case "$P always starts and never ends" "drift" "$P last finished" "$OTHER"
+
+  setup_repo 3; good_runs; good_pages; serve_ok; runs "$P" "going 2" "cancelled 14 4"
+  run_case "$P never came to an end at all" "drift" "None of the last runs of $P came to an end, so $WATCHED is not being probed" "$OTHER"
+
+  setup_repo 3; good_runs; good_pages; serve_ok; runs "$P" "going $(( MAX_RUN_MIN + 1 ))" "success 30 29"
+  run_case "$P going for $(( MAX_RUN_MIN + 1 )) minutes" "drift" "A run of $P that began $(( MAX_RUN_MIN + 1 )) minutes ago has not come to an end" "$OTHER"
+
+  setup_repo 3; good_runs; good_pages; serve_ok; runs "$P" "startup_failure 6 5" "success 16 15"
+  run_case "$P could not start" "drift" "$P last ended as 'startup_failure'" "$OTHER"
 
   setup_repo 3; good_runs; good_pages; serve_ok; echo '{"workflow_runs":[]}' > "CASE_RUNS_$P"
   run_case "$P never ran" "drift" "$P has never run, so $WATCHED is not being probed from here." "$OTHER"
@@ -305,6 +379,24 @@ report_case "our own open issue gets a comment instead" "drift" \
 report_case "a stranger's issue does not stand in for ours" "drift" \
   "[{\"number\":7,\"title\":\"$ISSUE_TITLE\",\"author\":{\"is_bot\":false}}]" "$OPENS" "- something is wrong"
 report_case "a check that broke off is reported, and says so" "none" '[]' "$OPENS" "$CUTSHORT"
+
+python3 "$HARNESS/extract.py" "$WF" run close > "$ROOT/close.sh" || { echo "EXTRACT FAILED"; exit 1; }
+close_case() { # close_case <name> <open issues> <call it should make>
+  setup_repo 3; echo "$2" > issues.json
+  GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=csnp/status GITHUB_RUN_ID=12345 GH_TOKEN=x PATH="$STUBBIN:$PATH" \
+    bash --noprofile --norc -eo pipefail "$ROOT/close.sh" > case.log 2>&1
+  local rc=$? said=yes
+  [ -z "$3" ] || { grep -q '^Recovered: ' posted-close.md && grep -q 'actions/runs/12345' posted-close.md; } || said=no
+  if [ $rc = 0 ] && [ "$(cat gh.log 2>/dev/null)" = "$3" ] && [ $said = yes ]; then PASS=$((PASS+1)); printf '  PASS  %s\n' "$1"
+  else FAIL=$((FAIL+1)); FAILED_CASES+=("$1"); printf '  FAIL  %s\n        wanted: %s\n        got:    %s\n' "$1" "${3:-no call}" "$(cat gh.log 2>/dev/null)"; tail -3 case.log; fi
+}
+close_case "the first run that passes closes our issue" \
+  "[{\"number\":7,\"title\":\"$ISSUE_TITLE\",\"author\":{\"is_bot\":true}}]" "issue close 7 --comment (text)"
+close_case "a stranger's issue is not closed" "[{\"number\":7,\"title\":\"$ISSUE_TITLE\",\"author\":{\"is_bot\":false}}]" ""
+close_case "nothing open, nothing done" '[]' ""
+CONDITION="$(python3 "$HARNESS/extract.py" "$WF" if close)"
+if [ "$CONDITION" = "steps.check.outputs.verdict == 'ok'" ]; then PASS=$((PASS+1)); printf '  PASS  %s\n' "close runs on ok alone"
+else FAIL=$((FAIL+1)); FAILED_CASES+=("close runs on ok alone"); printf '  FAIL  close runs on ok alone: %s\n' "$CONDITION"; fi
 for STEP in report fail; do
   # Without "!cancelled()" GitHub skips the step when the check itself broke off.
   CONDITION="$(python3 "$HARNESS/extract.py" "$WF" if "$STEP")"
