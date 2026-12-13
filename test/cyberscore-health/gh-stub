@@ -1,0 +1,17 @@
+#!/bin/bash
+# Stand-in for gh. "issue list" answers from the file issues.json through the --jq filter
+# it was given, so the filter that ships is the one that is tested. Every other call is
+# written down in gh.log, and the text it would have posted in posted-<verb>.md.
+set -uo pipefail
+
+verb="${2:-}"; filter="."; call=""; previous=""
+for word in "$@"; do
+  case "$previous" in
+    --jq)        filter="$word" ;;
+    --body-file) cp "$word" "posted-$verb.md" ;;
+    --comment)   printf '%s\n' "$word" > "posted-$verb.md"; word="(text)" ;;
+  esac
+  call="$call $word"; previous="$word"
+done
+
+if [ "$verb" = list ]; then jq -r "$filter" issues.json; else echo "${call# }" >> gh.log; fi
