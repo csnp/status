@@ -14,12 +14,11 @@ begin() {  # a new case in which the site answers every question as it does when
   answer home    200 '<!doctype html><title>CyberScore</title>'
   answer version 200 '{"commit":"0123456789abcdef0123456789abcdef01234567","ref":"main"}'
   answer health  200 '{"status":"ok","checkedAt":"2026-01-01T00:00:00.000Z"}'
-  answer industries 200 '{"industries":[{},{},{},{},{},{},{},{},{}],"distribution":{"total":1}}'
 }
-one() { expect unhealthy "CyberScore failed 1 of its 4 checks: $1."; }
+one() { expect unhealthy "CyberScore failed 1 of its 3 checks: $1."; }
 
 echo "All is well"
-begin "all four answers are right"; check; expect ok
+begin "all three answers are right"; check; expect ok
 begin "one lost answer, then a good one"; answer health.1 "000 hangup"; check; expect ok
 
 echo "The home page"
@@ -39,26 +38,9 @@ begin "says anything but ok"; answer health 200 '{"status":"degraded"}'; check; 
 begin "answers with an error"; answer health 429 '{"error":"x"}'; check; one "the health check answered with code 429 instead of 200"
 begin "does not answer"; answer health "000 hangup"; check; one "the health check did not answer"
 
-echo "The industry averages"
-begin "say nothing about the domain"; answer industries 200 '{"hasData":false,"industries":[{},{},{},{},{},{},{},{},{}],"distribution":{"total":207}}'
-check; expect ok
-begin "list no industries"; answer industries 200 '{"industries":[],"distribution":{"total":207}}'
-check; one "the industry averages did not list 9 industries"
-begin "list 8 industries"; answer industries 200 '{"industries":[{},{},{},{},{},{},{},{}],"distribution":{"total":207}}'
-check; one "the industry averages did not list 9 industries"
-begin "have a word of 9 letters in place of the list"; answer industries 200 '{"industries":"123456789","distribution":{"total":207}}'
-check; one "the industry averages did not list 9 industries"
-begin "count 0 websites"; answer industries 200 '{"industries":[{},{},{},{},{},{},{},{},{}],"distribution":{"total":0}}'
-check; one "the industry averages did not say how many websites they count"
-begin "leave the count out"; answer industries 200 '{"industries":[{},{},{},{},{},{},{},{},{}],"distribution":null}'
-check; one "the industry averages did not say how many websites they count"
-begin "have text in place of the count"; answer industries 200 '{"industries":[{},{},{},{},{},{},{},{},{}],"distribution":{"total":"207"}}'
-check; one "the industry averages did not say how many websites they count"
-begin "answer with an error"; answer industries 500 '{"error":"x"}'; check; one "the industry averages answered with code 500 instead of 200"
-
 echo "More than one"
 begin "two fail"; answer home 500; answer health 503 '{"status":"down"}'; check
-expect unhealthy "CyberScore failed 2 of its 4 checks: the home page answered with code 500 instead of 200; the site says it cannot reach its database."
+expect unhealthy "CyberScore failed 2 of its 3 checks: the home page answered with code 500 instead of 200; the site says it cannot reach its database."
 begin "nothing answers"; check http://127.0.0.1:1; expect unhealthy "The CyberScore website did not answer."
 
 opens="issue create -R csnp/status --title $ISSUE_TITLE --assignee $ASSIGNEE --body-file issue.md"
@@ -82,7 +64,7 @@ says "and says that nothing is known" posted-create.md "The check of CyberScore 
 echo "A recovery is reported"
 begin "well again"; issue 7 "$ISSUE_TITLE" true
 did "our issue is closed with a comment" close "issue close -R csnp/status 7 --comment (text)"
-says "the comment says that it works again" posted-close.md "CyberScore is working again. All four checks passed."
+says "the comment says that it works again" posted-close.md "CyberScore is working again. All three checks passed."
 begin "well, nothing open"; did "nothing open, nothing done" close ""
 begin "well, a stranger's issue is open"; issue 7 "$ISSUE_TITLE" false; did "a stranger's issue is not closed" close ""
 

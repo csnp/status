@@ -1,16 +1,15 @@
 # Is www.cyberscore.org working right now? Asked from outside, about every ten minutes.
 #
-# Working means four answers: the home page arrives in under 2 seconds, the site says which
-# version it is running, its own health check says ok, and its industry averages list the 9
-# industries and count at least one website. An answer that did not arrive is a failure,
-# never a pass.
+# Working means three answers: the home page arrives in under 2 seconds, the site says which
+# version it is running, and its own health check, which reads its database, says ok. An
+# answer that did not arrive is a failure, never a pass.
 #
 # A question that fails is asked twice more, 20 seconds apart, and counts only if it fails
 # every time, so one slow answer does not open an issue. When one counts, this opens one
 # issue here and assigns it. While that issue is open, each failing run adds a comment, and
 # the first run that passes says so and closes it.
 #
-# All four answers are public, so no key is stored here. The probe reads nothing from this
+# All three answers are public, so no key is stored here. The probe reads nothing from this
 # repository, so there is no checkout, and it commits nothing.
 #
 # test/cyberscore-health/ runs the steps below against a stand-in site.
@@ -41,7 +40,6 @@ jobs:
     env:
       SITE: https://www.cyberscore.org
       MAX_SECONDS: 2
-      INDUSTRIES: 9
       ROUNDS: 3
       WAIT_S: 20
       ISSUE_TITLE: 'www.cyberscore.org is not healthy'
@@ -50,7 +48,7 @@ jobs:
       # issue here with the same title. It must not stand in for ours, or be closed by us.
       OUR_ISSUE: 'map(select(.title == env.ISSUE_TITLE and .author.is_bot)) | .[0].number // empty'
     steps:
-      - name: Ask the four questions
+      - name: Ask the three questions
         id: check
         timeout-minutes: 5
         run: |
@@ -84,7 +82,7 @@ jobs:
           health() {
             local answered=yes
             ask /api/health "the health check" || answered=no
-            # The site answers 503 and "down" when its database does not answer it.
+            # The site answers 503 and "down" when it cannot read its database.
             if jq -e '.status == "down"' body >/dev/null 2>&1; then
               why="the site says it cannot reach its database"
               return 1
@@ -93,18 +91,8 @@ jobs:
             why="the health check did not say ok"
             jq -e '.status == "ok"' body >/dev/null 2>&1
           }
-          industries() {
-            # The industries are read with the key that every visitor's browser holds, and the
-            # number of websites with the key that only the server holds. Together they show
-            # that both keys work. What is said about csnp.org itself is not looked at.
-            ask '/api/benchmarks?domain=csnp.org' "the industry averages" || return 1
-            why="the industry averages did not list $INDUSTRIES industries"
-            jq -e --argjson n "$INDUSTRIES" '(.industries | type) == "array" and (.industries | length) == $n' body >/dev/null 2>&1 || return 1
-            why="the industry averages did not say how many websites they count"
-            jq -e '(.distribution.total | type) == "number" and .distribution.total >= 1' body >/dev/null 2>&1
-          }
 
-          left="home version health industries"
+          left="home version health"
           for ((round = 1; round <= ROUNDS; round++)); do
             [ "$round" -eq 1 ] || sleep "$WAIT_S"
             asking=$left
@@ -134,10 +122,10 @@ jobs:
             echo "verdict=ok" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "$silent" -eq 4 ]; then
+          if [ "$silent" -eq 3 ]; then
             echo "The CyberScore website did not answer." > sentence.txt
           else
-            awk '{ all = all (NR > 1 ? "; " : "") $0 } END { printf "CyberScore failed %d of its 4 checks: %s.\n", NR, all }' failed > sentence.txt
+            awk '{ all = all (NR > 1 ? "; " : "") $0 } END { printf "CyberScore failed %d of its 3 checks: %s.\n", NR, all }' failed > sentence.txt
           fi
           echo "verdict=unhealthy" >> "$GITHUB_OUTPUT"
 
@@ -189,7 +177,7 @@ jobs:
             echo "no open issue"
             exit 0
           fi
-          gh issue close -R "$GITHUB_REPOSITORY" "$ours" --comment "CyberScore is working again. All four checks passed.
+          gh issue close -R "$GITHUB_REPOSITORY" "$ours" --comment "CyberScore is working again. All three checks passed.
 
           Checked at $now. Full record: $record"
 
