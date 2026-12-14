@@ -1,0 +1,44 @@
+# Crossings check.
+#
+# The rule: no CSNP service reads another service's database, and each exchange between two
+# services is written down in crossings.json at the repository root. This workflow fails when the
+# code names a sibling host, a deployment name, a Supabase project or a setting that the
+# file does not declare, or when an entry is missing a field. The rule, the fields and what
+# the script reads are described at the top of scripts/crossings/check.mjs.
+#
+# The script has no dependencies, so nothing is installed. It lists files with
+# `git ls-files` and leaves out any file whose name starts or ends with ".env", so it
+# opens none of them.
+
+name: Crossings
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crossings-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  crossings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # The runner's own Node runs the script: it has no dependencies, and this repository
+      # installs none.
+      - name: The matcher's built-in cases
+        run: node scripts/crossings/check.mjs --self-test
+
+      - name: Every sibling host, project and setting the code names is declared
+        run: node scripts/crossings/check.mjs

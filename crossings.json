@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "repository": "csnp/status",
+  "about": "What this repository serves to, and asks of, the other CSNP services, each exchange with its purpose and what the receiver keeps. The rule it serves: no service reads another service's database. Where the code does not meet the rule yet, the entry says so under gaps. scripts/crossings/check.mjs fails the build when the code names a sibling host, project or setting that this file does not list; it reads text, so a name built when the code runs is not seen.",
+  "own": {
+    "hosts": [
+      "status.csnp.org"
+    ],
+    "supabaseProjects": [],
+    "settingPrefixes": []
+  },
+  "serves": [],
+  "calls": [
+    {
+      "id": "cyberscore.health.v1",
+      "route": "GET /api/health",
+      "version": 1,
+      "class": "publicData",
+      "purpose": "A scheduled workflow in this repository checks that CyberScore answers: its home page, its version file and its health route.",
+      "consentOrNotice": "Nothing about a person moves. All three answers are public.",
+      "readers": [
+        "anyone who reads this public repository's issues and workflow runs (status codes and response times, no content)"
+      ],
+      "receiverKeeps": "Nothing of the answer but its status code and response time. They are printed in the workflow run's log, and a failed check also writes them into an issue on this repository. The answer's body is read on the runner and not kept.",
+      "secretSetting": null,
+      "host": "www.cyberscore.org",
+      "ownerLogsEveryCall": false,
+      "gaps": [
+        "Not verified: that CyberScore logs every call."
+      ]
+    },
+    {
+      "id": "portal.publishedEvents.v1",
+      "route": "GET /rest/v1/events",
+      "version": 1,
+      "class": "publicData",
+      "purpose": "A scheduled workflow in this repository checks that the portal's database answers, by asking for one event id.",
+      "consentOrNotice": "Nothing about a person moves. Events are published for the public.",
+      "readers": [
+        "anyone who reads this public repository's issues and workflow runs (status codes and response times, no content)"
+      ],
+      "receiverKeeps": "Nothing of the answer but its status code and response time. They are printed in the workflow run's log, and a failed check also writes them into an issue on this repository. The answer's body is read on the runner and not kept.",
+      "secretSetting": null,
+      "host": "yciegikykkpdbahppgwg.supabase.co",
+      "supabaseProject": "yciegikykkpdbahppgwg",
+      "settings": [
+        "SUPABASE_ANON_KEY"
+      ],
+      "ownerLogsEveryCall": false,
+      "gaps": [
+        "The check reads a table through the portal project's REST door with its browser-facing key (the repository secret SUPABASE_ANON_KEY). A health route with a version of its own does not exist yet.",
+        "Only the portal project's request log records a call."
+      ]
+    },
+    {
+      "id": "portal.checkInLiveness.v1",
+      "route": "POST /functions/v1/check-in",
+      "version": 1,
+      "class": "publicData",
+      "purpose": "A scheduled workflow in this repository checks that the portal's functions answer: an empty request must be refused with 401.",
+      "consentOrNotice": "Nothing about a person moves. The check learns the status code only.",
+      "readers": [
+        "anyone who reads this public repository's issues and workflow runs (status codes and response times, no content)"
+      ],
+      "receiverKeeps": "Nothing of the answer but its status code and response time. They are printed in the workflow run's log, and a failed check also writes them into an issue on this repository. The answer's body is read on the runner and not kept.",
+      "secretSetting": null,
+      "host": "yciegikykkpdbahppgwg.supabase.co",
+      "supabaseProject": "yciegikykkpdbahppgwg",
+      "ownerLogsEveryCall": false,
+      "gaps": [
+        "Only the portal project's request log records a call."
+      ]
+    }
+  ],
+  "links": [
+    "portal.csnp.org",
+    "csnp.org"
+  ]
+}
